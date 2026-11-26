@@ -1,5 +1,18 @@
 import { escHtml } from "./format.js";
 
+// GFM/pandoc-style inline math rules: the opening `$` must hug non-space
+// content, the closing `$` must hug non-space content on its left and must
+// not be followed by a digit. This rejects currency like "worth $33 or $20"
+// while still accepting real formulas like "$e^{i\\pi}$".
+const INLINE_MATH_PATTERN = /(^|[^\\$])\$(?!\s)([^$\n]*?[^$\s])\$(?!\d)/g;
+
+const unescapeMathEntities = (value) =>
+  value
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
+
 export function renderMarkdown(text, imageBase = "") {
   const blocks = [];
   const originalSource = String(text || "").replace(/\r\n/g, "\n");
@@ -29,11 +42,19 @@ export function renderMarkdown(text, imageBase = "") {
 
   const renderInline = (value) => {
     const codes = [];
+    const mathSpans = [];
     let result = escHtml(value);
     result = result.replace(/`([^`]+)`/g, (_, code) => {
       const key = `\u0000INLINE${codes.length}\u0000`;
       codes.push(`<code>${code}</code>`);
       return key;
+    });
+    // Protect real inline math from the emphasis/link rules below, and
+    // single `$` currency amounts from KaTeX's naive delimiter pairing.
+    result = result.replace(INLINE_MATH_PATTERN, (_, prefix, body) => {
+      const key = `\u0000MATH${mathSpans.length}\u0000`;
+      mathSpans.push(body);
+      return `${prefix}${key}`;
     });
     result = result
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
@@ -48,6 +69,19 @@ export function renderMarkdown(text, imageBase = "") {
         /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
         '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
       );
+    if (mathSpans.length) {
+      result = result.replace(/\u0000MATH(\d+)\u0000/g, (_, index) => {
+        const body = mathSpans[Number(index)] ?? "";
+        if (globalThis.katex && typeof globalThis.katex.renderToString === "function") {
+          try {
+            return globalThis.katex.renderToString(unescapeMathEntities(body), { throwOnError: false });
+          } catch {
+            // Fall through to raw text below.
+          }
+        }
+        return `$${body}$`;
+      });
+    }
     return result.replace(/\u0000INLINE(\d+)\u0000/g, (_, index) => codes[Number(index)] || "");
   };
   const flushParagraph = () => {
@@ -95,8 +129,10 @@ export function renderMarkdown(text, imageBase = "") {
       } else {
         mathBlockLines.push(trimmed);
         inMathBlock = false;
+        // Plain escaping only: LaTeX sources must not pass through markdown
+        // inline rules (emphasis/code/links would corrupt the formula body).
         html.push(
-          `<p><span data-source-line="${mathBlockStartLine}">${renderInline(mathBlockLines.join("\n"))}</span></p>`,
+          `<p><span data-source-line="${mathBlockStartLine}">${escHtml(mathBlockLines.join("\n"))}</span></p>`,
         );
         mathBlockLines = [];
       }
@@ -174,7 +210,7 @@ export function renderMarkdown(text, imageBase = "") {
   // Flush any unclosed math block (e.g. cancelled mid-formula)
   if (inMathBlock && mathBlockLines.length) {
     html.push(
-      `<p><span data-source-line="${mathBlockStartLine}">${renderInline(mathBlockLines.join("\n"))}</span></p>`,
+      `<p><span data-source-line="${mathBlockStartLine}">${escHtml(mathBlockLines.join("\n"))}</span></p>`,
     );
   }
   flushAll();
@@ -184,11 +220,11 @@ export function renderMarkdown(text, imageBase = "") {
 export function renderContent(element, text, imageBase = "") {
   element.innerHTML = renderMarkdown(String(text || ""), imageBase);
   if (typeof globalThis.renderMathInElement === "function") {
+    // Only block-level `$$` is handled here. Inline `$...$` is tokenized by
+    // renderInline (GFM rules) because auto-render's naive single-`$`
+    // pairing misfires on currency text like "$33 or $20".
     globalThis.renderMathInElement(element, {
-      delimiters: [
-        { left: "$$", right: "$$", display: true },
-        { left: "$", right: "$", display: false },
-      ],
+      delimiters: [{ left: "$$", right: "$$", display: true }],
     });
   }
 }
