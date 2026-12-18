@@ -46,8 +46,10 @@ async function runGit(dataDir: string, args: string[], allowedExitCodes = [0]): 
       shell: false,
       windowsHide: true,
     });
-    let stdout = "";
-    let stderr = "";
+    // 收集 Buffer 后一次性解码：逐块 toString() 会在 chunk 边界处把中文（多字节
+    // UTF-8）劈成 U+FFFD，导致 status 输出里的中文路径、提交输出出现乱码。
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -55,10 +57,10 @@ async function runGit(dataDir: string, args: string[], allowedExitCodes = [0]): 
     }, GIT_TIMEOUT_MS);
 
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+      stdoutChunks.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+      stderrChunks.push(chunk);
     });
     child.on("error", (error) => {
       clearTimeout(timer);
@@ -66,6 +68,8 @@ async function runGit(dataDir: string, args: string[], allowedExitCodes = [0]): 
     });
     child.on("close", (exitCode) => {
       clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf-8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf-8");
       const output = formatOutput(stdout, stderr);
       if (timedOut) {
         reject(new GitSyncError("Git 操作超时，已停止执行。", "git_error", output));
