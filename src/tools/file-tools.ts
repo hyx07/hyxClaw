@@ -51,6 +51,59 @@ const IMAGE_EXTENSIONS = new Set([
 const DEFAULT_READ_LINES = 2000;
 const MAX_READ_BYTES = 50 * 1024; // 50 KiB per read
 
+// grep 只扫文本文件。二进制（图片、PDF、压缩包、字体、音视频等）按 UTF-8 解码会得到
+// 满屏 U+FFFD 的乱码行，一旦碰巧命中正则就会把垃圾塞进模型上下文。先用扩展名挡掉
+// 已知二进制，再用文件头嗅探兜底。
+const BINARY_EXTENSIONS = new Set([
+  ...IMAGE_EXTENSIONS,
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".rar",
+  ".7z",
+  ".xls",
+  ".xlsx",
+  ".doc",
+  ".docx",
+  ".ppt",
+  ".pptx",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".flac",
+  ".mp4",
+  ".mov",
+  ".avi",
+  ".mkv",
+  ".exe",
+  ".dll",
+  ".so",
+  ".bin",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+  ".eot",
+]);
+
+/** 嗅探文件头：含 NUL 字节，或前若干字节不是合法 UTF-8，就按二进制处理 */
+const BINARY_SNIFF_BYTES = 8 * 1024;
+
+function looksBinary(buffer: Buffer): boolean {
+  const head = buffer.subarray(0, BINARY_SNIFF_BYTES);
+  for (let i = 0; i < head.length; i++) {
+    if (head[i] === 0) return true;
+  }
+  try {
+    // stream: true 让被截断在末尾的多字节字符不算错误，避免误判正常中文文本
+    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: true });
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 // Truncate `text` to at most `maxBytes` UTF-8 bytes without splitting a
 // multi-byte character (back off past any trailing continuation bytes).
 function truncateToBytes(text: string, maxBytes: number): string {
@@ -283,7 +336,7 @@ function makeGrepTool(policy: FilePolicy): ToolDefinition<GrepInput> {
   return {
     name: "grep",
     description:
-      "在允许目录或允许单个文件下搜索文件内容。返回匹配的文件路径、行号和行文本。pattern 默认按 JavaScript 正则表达式解析（不区分大小写）：'TODO|FIXME' 即多关键词，'.' '*' '^' '$' '(' ')' 等为元字符。要搜索含元字符的字面文本（如 'a.b'、'C++'、'3.5%'）请传 literal: true。结果最多 200 条，超出时末尾标记 results truncated。",
+      "在允许目录或允许单个文件下搜索文件内容。返回匹配的文件路径、行号和行文本。pattern 默认按 JavaScript 正则表达式解析（不区分大小写）：'TODO|FIXME' 即多关键词，'.' '*' '^' '$' '(' ')' 等为元字符。要搜索含元字符的字面文本（如 'a.b'、'C++'、'3.5%'）请传 literal: true。只搜索文本文件，图片、PDF、压缩包等二进制文件会被跳过。结果最多 200 条，超出时末尾标记 results truncated。",
     inputSchema: {
       type: "object",
       properties: {
@@ -351,8 +404,11 @@ function makeGrepTool(policy: FilePolicy): ToolDefinition<GrepInput> {
             throw err;
           }
           for (const file of files) {
+            if (BINARY_EXTENSIONS.has(path.extname(file).toLowerCase())) continue;
             try {
-              const content = await fs.readFile(file, "utf-8");
+              const buffer = await fs.readFile(file);
+              if (looksBinary(buffer)) continue;
+              const content = buffer.toString("utf-8");
               const lines = content.split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
                 if (!matcher(lines[i])) continue;

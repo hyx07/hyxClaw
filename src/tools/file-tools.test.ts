@@ -274,6 +274,45 @@ describe("search tool", () => {
     expect(result.content).toContain("No matches found");
     expect(result.content).toContain("literal: true");
   });
+
+  it("skips binary files by extension even when the bytes contain the keyword", async () => {
+    // 回归：曾把图片的二进制内容当 grep 结果返回（满屏 U+FFFD）
+    const png = path.join(knowledgeBaseDir, "chart.png");
+    await writeFile(png, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("全球需求", "utf-8")]));
+    await getTool("write").execute({ path: "knowledge_base/note.md", content: "全球需求 稳步增长" });
+
+    const result = await getTool("grep").execute({ pattern: "全球需求" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content).toContain("knowledge_base/note.md");
+    expect(result.content).not.toContain("chart.png");
+  });
+
+  it("skips files whose header contains NUL bytes", async () => {
+    const file = path.join(inputsDir, "data.dat");
+    await writeFile(file, Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from("全球需求", "utf-8")]));
+
+    const result = await getTool("grep").execute({ pattern: "全球需求" });
+    expect(result.content).toContain("No matches found");
+  });
+
+  it("skips files that are not valid UTF-8 (e.g. GBK encoded)", async () => {
+    // “全球” 的 GBK 字节（C8 AB C7 F2）不是合法 UTF-8，按文本解码会得到乱码
+    const file = path.join(inputsDir, "legacy.txt");
+    await writeFile(file, Buffer.from([0xc8, 0xab, 0xc7, 0xf2, 0xe9, 0x9c, 0x80]));
+
+    const result = await getTool("grep").execute({ pattern: "." });
+    expect(result.content).toContain("No matches found");
+  });
+
+  it("still matches UTF-8 text with multi-byte characters at the sniff boundary", async () => {
+    // 8 KB 嗅探窗口正好切在汉字中间时不应误判为二进制
+    const filler = "a".repeat(8 * 1024 - 1);
+    await getTool("write").execute({ path: "inputs/boundary.md", content: `${filler}消费直接是生产` });
+
+    const result = await getTool("grep").execute({ pattern: "消费直接是生产" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content).toContain("inputs/boundary.md");
+  });
 });
 
 describe("delete tool", () => {
